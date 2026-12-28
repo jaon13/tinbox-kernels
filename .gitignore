@@ -1,0 +1,6 @@
+# Build outputs & signing keys (never commit GPL binaries or private keys!)
+work/
+dist/
+*.elf
+*.priv
+*.tar.xz

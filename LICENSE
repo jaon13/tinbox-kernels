@@ -1,0 +1,11 @@
+GPL-2.0-only Kernel Release Configuration Repository
+
+The Linux kernel binaries built and published by this repository's GitHub
+Actions workflow are derived from upstream Linux 6.12.123 LTS and are licensed
+under the GNU General Public License, version 2 only (GPL-2.0-only).
+
+Upstream source: https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.123.tar.xz
+Full GPL-2.0-only license text: https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt
+(and `COPYING` / `LICENSES/preferred/GPL-2.0` inside the upstream Linux tarball).
+
+Zero prebuilt kernel binaries are committed to this Git repository.

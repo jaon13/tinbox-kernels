@@ -1,0 +1,193 @@
+# Template GitHub Actions workflow for external GPL-2.0-only kernel releases.
+# Commit this file as `.github/workflows/release-kernels.yml` in a dedicated public
+# kernel release repository (e.g. `jaon13/tinbox-kernels`).
+#
+# Required repository layout:
+#   configs/engine.config          (WHPX minimal virtio-mmio kernel config)
+#   configs/openvmm.config         (OpenVMM SMP+ACPI+PCI+Hyper-V kernel config)
+#   scripts/sign_release.py        (copied from scripts/kernel-release/sign_release.py)
+#
+# Required repository secret:
+#   KERNEL_SIGNING_PRIVATE_KEY     (64 lowercase hex chars = raw 32-byte Ed25519 seed)
+#
+# Policy: ZERO GPL-2.0-only vmlinux binaries are ever committed to Git.
+
+name: Release Signed Kernels
+
+on:
+  push:
+    tags:
+      - "kernels-v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag (e.g. kernels-v6.12.123-r1)"
+        required: true
+        default: "kernels-v6.12.123-r1"
+      kernel_version:
+        description: "Upstream Linux kernel version"
+        required: true
+        default: "6.12.123"
+      expected_source_sha256:
+        description: "Expected SHA-256 of linux-<version>.tar.xz"
+        required: true
+        default: "392e4f76ff9c70efabf4dc6d35ed340934b8b8c58e1c02fe8e19c53d842d37d5"
+
+permissions:
+  contents: write
+
+jobs:
+  build-sign-publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      SOURCE_DATE_EPOCH: "1766880000"
+      KBUILD_BUILD_USER: "reproducible"
+      KBUILD_BUILD_HOST: "tinbox-ci"
+      KBUILD_BUILD_TIMESTAMP: "Sun Dec 28 00:00:00 UTC 2026"
+      TZ: "UTC"
+      LC_ALL: "C"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4 # Production tip: pin to full commit SHA
+
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.release_tag }}"
+            KVER="${{ inputs.kernel_version }}"
+            SRC_SHA="${{ inputs.expected_source_sha256 }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            KVER="$(echo "${TAG}" | sed -E 's/^kernels-v([0-9]+\.[0-9]+\.[0-9]+).*/\1/')"
+            SRC_SHA="392e4f76ff9c70efabf4dc6d35ed340934b8b8c58e1c02fe8e19c53d842d37d5"
+          fi
+          MAJOR="$(echo "${KVER}" | cut -d. -f1)"
+          SRC_URL="https://cdn.kernel.org/pub/linux/kernel/v${MAJOR}.x/linux-${KVER}.tar.xz"
+          echo "release_tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "kernel_version=${KVER}" >> "${GITHUB_OUTPUT}"
+          echo "source_url=${SRC_URL}" >> "${GITHUB_OUTPUT}"
+          echo "source_sha256=${SRC_SHA}" >> "${GITHUB_OUTPUT}"
+          echo "base_url=https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Verify signing secret is configured
+        shell: bash
+        env:
+          KERNEL_SIGNING_PRIVATE_KEY: ${{ secrets.KERNEL_SIGNING_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KERNEL_SIGNING_PRIVATE_KEY}" ]; then
+            echo "ERROR: secrets.KERNEL_SIGNING_PRIVATE_KEY is missing." >&2
+            exit 1
+          fi
+
+      - name: Install kernel build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential cpio flex libelf-dev libssl-dev \
+            python3 xz-utils binutils curl
+
+      - name: Download and verify Linux source tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          KVER="${{ steps.meta.outputs.kernel_version }}"
+          URL="${{ steps.meta.outputs.source_url }}"
+          EXPECTED="${{ steps.meta.outputs.source_sha256 }}"
+          mkdir -p work dist
+          curl -fsSL --retry 3 "${URL}" -o "work/linux-${KVER}.tar.xz"
+          ACTUAL="$(sha256sum "work/linux-${KVER}.tar.xz" | awk '{print $1}')"
+          if [ "${ACTUAL}" != "${EXPECTED}" ]; then
+            echo "ERROR: Source SHA-256 mismatch: expected=${EXPECTED}, actual=${ACTUAL}" >&2
+            exit 1
+          fi
+          echo "Verified source tarball SHA-256: ${ACTUAL}"
+          tar -xf "work/linux-${KVER}.tar.xz" -C work
+
+      - name: Build WHPX kernel (vmlinux-engine.elf)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SRC="work/linux-${{ steps.meta.outputs.kernel_version }}"
+          mkdir -p work/build-whpx
+          cp configs/engine.config work/build-whpx/.config
+          make -C "${SRC}" O="${PWD}/work/build-whpx" olddefconfig
+          make -C "${SRC}" O="${PWD}/work/build-whpx" -j"$(nproc)" vmlinux
+          cp work/build-whpx/vmlinux dist/vmlinux-engine.elf
+          cp work/build-whpx/.config dist/engine.config
+          readelf -h dist/vmlinux-engine.elf
+
+      - name: Build OpenVMM kernel (vmlinux-openvmm.elf)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SRC="work/linux-${{ steps.meta.outputs.kernel_version }}"
+          mkdir -p work/build-openvmm
+          cp configs/openvmm.config work/build-openvmm/.config
+          make -C "${SRC}" O="${PWD}/work/build-openvmm" olddefconfig
+          make -C "${SRC}" O="${PWD}/work/build-openvmm" -j"$(nproc)" vmlinux
+          cp work/build-openvmm/vmlinux dist/vmlinux-openvmm.elf
+          cp work/build-openvmm/.config dist/openvmm.config
+          readelf -h dist/vmlinux-openvmm.elf
+
+      - name: Generate SHA256SUMS, signed manifest, and verify
+        shell: bash
+        env:
+          KERNEL_SIGNING_PRIVATE_KEY: ${{ secrets.KERNEL_SIGNING_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          (
+            cd dist
+            sha256sum vmlinux-engine.elf engine.config vmlinux-openvmm.elf openvmm.config > SHA256SUMS
+          )
+          python3 scripts/sign_release.py --build-manifest \
+            --release-tag "${{ steps.meta.outputs.release_tag }}" \
+            --base-url "${{ steps.meta.outputs.base_url }}" \
+            --whpx-elf dist/vmlinux-engine.elf \
+            --whpx-config dist/engine.config \
+            --openvmm-elf dist/vmlinux-openvmm.elf \
+            --openvmm-config dist/openvmm.config \
+            --source-url "${{ steps.meta.outputs.source_url }}" \
+            --source-sha256 "${{ steps.meta.outputs.source_sha256 }}" \
+            --out dist/kernels-manifest.json
+          python3 scripts/sign_release.py --derive-pub \
+            --priv-env KERNEL_SIGNING_PRIVATE_KEY \
+            --pub-out dist/release-public-key.hex
+          python3 scripts/sign_release.py --sign \
+            --priv-env KERNEL_SIGNING_PRIVATE_KEY \
+            --in dist/kernels-manifest.json \
+            --out dist/kernels-manifest.json.sig
+          python3 scripts/sign_release.py --verify \
+            --pub dist/release-public-key.hex \
+            --in dist/kernels-manifest.json \
+            --sig dist/kernels-manifest.json.sig
+          python3 scripts/sign_release.py --tamper-selftest \
+            --pub dist/release-public-key.hex \
+            --in dist/kernels-manifest.json \
+            --sig dist/kernels-manifest.json.sig
+
+      - name: Publish GitHub Release (external GPL-2.0-only artifacts)
+        uses: softprops/action-gh-release@v2 # Production tip: pin to full commit SHA
+        with:
+          tag_name: ${{ steps.meta.outputs.release_tag }}
+          name: "Tinbox External Kernels ${{ steps.meta.outputs.release_tag }}"
+          body: |
+            External **GPL-2.0-only** Linux `${{ steps.meta.outputs.kernel_version }}` kernels built reproducibly from `${{ steps.meta.outputs.source_url }}`.
+
+            These binaries are NOT bundled inside the MIT OR Apache-2.0 `tinbox` source repository.
+            Verify `kernels-manifest.json` against `kernels-manifest.json.sig` and `release-public-key.hex` before use.
+          files: |
+            dist/vmlinux-engine.elf
+            dist/engine.config
+            dist/vmlinux-openvmm.elf
+            dist/openvmm.config
+            dist/SHA256SUMS
+            dist/kernels-manifest.json
+            dist/kernels-manifest.json.sig
+            dist/release-public-key.hex
