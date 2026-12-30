@@ -22,8 +22,14 @@ tinbox kernel fetch `
 
 - `configs/engine.config` — Linux `6.12.123` WHPX minimal `virtio-mmio` + `CONFIG_POSIX_TIMERS=y` config
 - `configs/openvmm.config` — Linux `6.12.123` OpenVMM SMP + ACPI + PCI + Hyper-V + `CONFIG_POSIX_TIMERS=y` config
-- `scripts/sign_release.py` — Pure-stdlib RFC 8032 Ed25519 manifest & signing tool
-- `.github/workflows/release-kernels.yml` — Automated build, sign, self-test, and GitHub Release workflow
+- `configs/gpu-overlay.fragment` — Built-in GPU-PV (`CONFIG_DXGKRNL=y`), zero-copy `CONFIG_EROFS_FS=y`, 9p/vsock, and bridge/NAT fragment applied on top of `Microsoft/config-wsl` & `config-wsl-arm64`
+- `scripts/sign_release.py` — Pure-stdlib RFC 8032 Ed25519 manifest & signing tool (supports `--extra-kernel <profile>:<path>:<config>`)
+- `.github/workflows/release-kernels.yml` — Automated WHPX/OpenVMM build, sign, self-test, and GitHub Release workflow
+- `.github/workflows/release-gpu-kernels.yml` — Automated x86_64 (`kernel-gpu-x64.bin`) and ARM64 (`kernel-gpu-arm64.bin`) GPU-PV kernel release workflow
+
+## GPU-PV Kernels (x86_64 & ARM64)
+
+Trigger with a `gpu-kernels-v*` tag or manual `workflow_dispatch` to publish Ed25519-signed `microsoft/WSL2-Linux-Kernel` builds with built-in `dxgkrnl` + `CONFIG_EROFS_FS=y` + `CONFIG_BRIDGE=y` for both x64 PCs and Windows 11 ARM64 (RTX Spark PC) machines.
 
 ## License
 

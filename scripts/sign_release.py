@@ -245,6 +245,39 @@ def _verify_elf64_x86_64(path: Path) -> None:
         )
 
 
+def _verify_kernel_image(path: Path) -> None:
+    size = path.stat().st_size
+    with path.open("rb") as fh:
+        data = fh.read(64)
+    if len(data) < 64:
+        raise ValueError(f"'{path}' is too small ({len(data)} bytes) to be a kernel image")
+    if data[:4] == b"\x7fELF":
+        ei_class = data[4]
+        ei_data = data[5]
+        e_type, e_machine = struct.unpack_from("<HH", data, 16)
+        if ei_class != 2 or ei_data != 1 or e_machine not in (62, 183):
+            raise ValueError(
+                f"'{path}' is not a supported ELF64 LE x86_64/aarch64 kernel "
+                f"(class={ei_class}, data={ei_data}, e_type={e_type}, e_machine={e_machine})"
+            )
+        return
+    if data[:2] == b"MZ" and size >= 65536:
+        return
+    raise ValueError(
+        f"'{path}' is neither an ELF64 x86_64/aarch64 kernel nor a bzImage/EFI-stub Image (size={size}, magic={data[:4]!r})"
+    )
+
+
+def _parse_extra_kernel_spec(spec: str) -> tuple[str, Path, Path]:
+    import re
+    parts = re.split(r":(?![\\/])", spec, maxsplit=2)
+    if len(parts) != 3 or not all(parts):
+        raise ValueError(
+            f"Invalid --extra-kernel '{spec}' (expected <profile>:<kernel_path>:<config_path>)"
+        )
+    return parts[0].strip(), Path(parts[1]), Path(parts[2])
+
+
 def _utc_now_iso() -> str:
     return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -315,17 +348,38 @@ def _join_download_url(base_url: str, filename: str) -> str:
 
 
 def cmd_build_manifest(args: argparse.Namespace) -> int:
-    whpx_elf = Path(args.whpx_elf)
-    whpx_cfg = Path(args.whpx_config)
-    ovmm_elf = Path(args.openvmm_elf)
-    ovmm_cfg = Path(args.openvmm_config)
+    has_legacy = any(
+        getattr(args, k) is not None
+        for k in ("whpx_elf", "whpx_config", "openvmm_elf", "openvmm_config")
+    )
+    extra_specs = [_parse_extra_kernel_spec(s) for s in (args.extra_kernel or [])]
+    if not has_legacy and not extra_specs:
+        raise ValueError(
+            "Provide either --whpx-*/--openvmm-* kernel flags or at least one --extra-kernel entry"
+        )
 
-    for p in (whpx_elf, whpx_cfg, ovmm_elf, ovmm_cfg):
-        if not p.is_file():
-            raise FileNotFoundError(f"Required input file not found: '{p}'")
+    whpx_elf = Path(args.whpx_elf) if args.whpx_elf else None
+    whpx_cfg = Path(args.whpx_config) if args.whpx_config else None
+    ovmm_elf = Path(args.openvmm_elf) if args.openvmm_elf else None
+    ovmm_cfg = Path(args.openvmm_config) if args.openvmm_config else None
 
-    _verify_elf64_x86_64(whpx_elf)
-    _verify_elf64_x86_64(ovmm_elf)
+    if has_legacy:
+        if not all((whpx_elf, whpx_cfg, ovmm_elf, ovmm_cfg)):
+            raise ValueError(
+                "Legacy WHPX/OpenVMM mode requires all four of --whpx-elf, --whpx-config, --openvmm-elf, --openvmm-config"
+            )
+        assert whpx_elf and whpx_cfg and ovmm_elf and ovmm_cfg
+        for p in (whpx_elf, whpx_cfg, ovmm_elf, ovmm_cfg):
+            if not p.is_file():
+                raise FileNotFoundError(f"Required input file not found: '{p}'")
+        _verify_elf64_x86_64(whpx_elf)
+        _verify_elf64_x86_64(ovmm_elf)
+
+    for profile, k_path, c_path in extra_specs:
+        for p in (k_path, c_path):
+            if not p.is_file():
+                raise FileNotFoundError(f"Required input file for '{profile}' not found: '{p}'")
+        _verify_kernel_image(k_path)
 
     source_url = args.source_url
     source_sha256 = args.source_sha256
@@ -334,21 +388,21 @@ def cmd_build_manifest(args: argparse.Namespace) -> int:
         info: dict[str, Any] = json.loads(info_path.read_text(encoding="utf-8-sig"))
         source_url = source_url or info.get("source_url")
         source_sha256 = source_sha256 or info.get("source_tarball_sha256") or info.get("source_sha256")
-        if "base_config_sha256" in info:
+        if whpx_cfg and "base_config_sha256" in info:
             actual_base = _sha256_file(whpx_cfg)
             if actual_base != str(info["base_config_sha256"]).lower():
                 raise ValueError(
                     f"WHPX config SHA-256 mismatch vs kernel_info base_config_sha256: "
                     f"{actual_base} != {info['base_config_sha256']}"
                 )
-        if "config_sha256" in info:
+        if ovmm_cfg and "config_sha256" in info:
             actual_ovmm_cfg = _sha256_file(ovmm_cfg)
             if actual_ovmm_cfg != str(info["config_sha256"]).lower():
                 raise ValueError(
                     f"OpenVMM config SHA-256 mismatch vs kernel_info config_sha256: "
                     f"{actual_ovmm_cfg} != {info['config_sha256']}"
                 )
-        if "vmlinux_sha256" in info:
+        if ovmm_elf and "vmlinux_sha256" in info:
             actual_ovmm_elf = _sha256_file(ovmm_elf)
             if actual_ovmm_elf != str(info["vmlinux_sha256"]).lower():
                 raise ValueError(
@@ -359,10 +413,30 @@ def cmd_build_manifest(args: argparse.Namespace) -> int:
     if not source_url or not source_sha256:
         raise ValueError("source_url and source_sha256 are required (via --kernel-info or explicit flags)")
 
-    whpx_sha = _sha256_file(whpx_elf)
-    whpx_cfg_sha = _sha256_file(whpx_cfg)
-    ovmm_sha = _sha256_file(ovmm_elf)
-    ovmm_cfg_sha = _sha256_file(ovmm_cfg)
+    kernels_map: dict[str, dict[str, Any]] = {}
+    if whpx_elf and whpx_cfg and ovmm_elf and ovmm_cfg:
+        kernels_map["whpx"] = {
+            "filename": whpx_elf.name,
+            "download_url": _join_download_url(args.base_url, whpx_elf.name),
+            "size_bytes": whpx_elf.stat().st_size,
+            "sha256": _sha256_file(whpx_elf),
+            "config_sha256": _sha256_file(whpx_cfg),
+        }
+        kernels_map["openvmm"] = {
+            "filename": ovmm_elf.name,
+            "download_url": _join_download_url(args.base_url, ovmm_elf.name),
+            "size_bytes": ovmm_elf.stat().st_size,
+            "sha256": _sha256_file(ovmm_elf),
+            "config_sha256": _sha256_file(ovmm_cfg),
+        }
+    for profile, k_path, c_path in extra_specs:
+        kernels_map[profile] = {
+            "filename": k_path.name,
+            "download_url": _join_download_url(args.base_url, k_path.name),
+            "size_bytes": k_path.stat().st_size,
+            "sha256": _sha256_file(k_path),
+            "config_sha256": _sha256_file(c_path),
+        }
 
     manifest: dict[str, Any] = {
         "schema_version": 1,
@@ -371,30 +445,15 @@ def cmd_build_manifest(args: argparse.Namespace) -> int:
         "license": "GPL-2.0-only",
         "source_url": source_url,
         "source_sha256": str(source_sha256).lower(),
-        "kernels": {
-            "whpx": {
-                "filename": whpx_elf.name,
-                "download_url": _join_download_url(args.base_url, whpx_elf.name),
-                "size_bytes": whpx_elf.stat().st_size,
-                "sha256": whpx_sha,
-                "config_sha256": whpx_cfg_sha,
-            },
-            "openvmm": {
-                "filename": ovmm_elf.name,
-                "download_url": _join_download_url(args.base_url, ovmm_elf.name),
-                "size_bytes": ovmm_elf.stat().st_size,
-                "sha256": ovmm_sha,
-                "config_sha256": ovmm_cfg_sha,
-            },
-        },
+        "kernels": kernels_map,
     }
 
     out_path = Path(args.out)
     rendered = json.dumps(manifest, indent=2, ensure_ascii=False) + "\n"
     _write_utf8_lf(out_path, rendered)
     print(f"MANIFEST OK | out={out_path} | sha256={_sha256_file(out_path)}")
-    print(f"  whpx:    {whpx_elf.name} ({whpx_elf.stat().st_size} B) sha256={whpx_sha}")
-    print(f"  openvmm: {ovmm_elf.name} ({ovmm_elf.stat().st_size} B) sha256={ovmm_sha}")
+    for profile, entry in kernels_map.items():
+        print(f"  {profile}: {entry['filename']} ({entry['size_bytes']} B) sha256={entry['sha256']}")
     return 0
 
 
@@ -524,6 +583,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--whpx-config", help="Path to engine.config")
     p.add_argument("--openvmm-elf", help="Path to vmlinux-openvmm.elf")
     p.add_argument("--openvmm-config", help="Path to openvmm.config")
+    p.add_argument(
+        "--extra-kernel",
+        action="append",
+        help="Additional kernel profile entry: <profile>:<kernel_path>:<config_path>",
+    )
     p.add_argument("--kernel-info", help="Path to artifacts/kernel_v1_info.json")
     p.add_argument("--source-url", help="Override Linux source tarball URL")
     p.add_argument("--source-sha256", help="Override Linux source tarball SHA-256")
@@ -547,7 +611,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.derive_pub:
             return cmd_derive_pub(args)
         if args.build_manifest:
-            required = ["release_tag", "base_url", "whpx_elf", "whpx_config", "openvmm_elf", "openvmm_config", "out"]
+            required = ["release_tag", "base_url", "out"]
             missing = [f"--{k.replace('_', '-')}" for k in required if not getattr(args, k)]
             if missing:
                 parser.error(f"--build-manifest missing required flags: {', '.join(missing)}")

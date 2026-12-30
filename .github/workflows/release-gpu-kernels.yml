@@ -1,0 +1,201 @@
+# GitHub Actions workflow for signed GPU-PV (`dxgkrnl` + `CONFIG_EROFS_FS=y`) Linux kernels
+# targeting both x86_64 (`kernel-gpu-x64.bin`) and ARM64 (`kernel-gpu-arm64.bin`).
+#
+# Policy: ZERO GPL-2.0-only kernel binaries are ever committed to Git.
+
+name: Release Signed GPU-PV Kernels
+
+on:
+  push:
+    tags:
+      - "gpu-kernels-v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag (e.g. gpu-kernels-v6.18.68.2-r1)"
+        required: true
+        default: "gpu-kernels-v6.18.68.2-r1"
+      wsl_kernel_tag:
+        description: "Upstream microsoft/WSL2-Linux-Kernel tag"
+        required: true
+        default: "linux-msft-wsl-6.18.68.2"
+
+permissions:
+  contents: write
+
+jobs:
+  build-sign-publish-gpu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      SOURCE_DATE_EPOCH: "1766880000"
+      KBUILD_BUILD_USER: "reproducible"
+      KBUILD_BUILD_HOST: "tinbox-ci"
+      KBUILD_BUILD_TIMESTAMP: "Sun Dec 28 00:00:00 UTC 2026"
+      TZ: "UTC"
+      LC_ALL: "C"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.release_tag }}"
+            WSL_TAG="${{ inputs.wsl_kernel_tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            WSL_TAG="$(echo "${TAG}" | sed -E 's/^gpu-kernels-v([0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?).*/linux-msft-wsl-\1/')"
+          fi
+          SRC_URL="https://github.com/microsoft/WSL2-Linux-Kernel/archive/refs/tags/${WSL_TAG}.tar.gz"
+          echo "release_tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "wsl_kernel_tag=${WSL_TAG}" >> "${GITHUB_OUTPUT}"
+          echo "source_url=${SRC_URL}" >> "${GITHUB_OUTPUT}"
+          echo "base_url=https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Verify signing secret is configured
+        shell: bash
+        env:
+          KERNEL_SIGNING_PRIVATE_KEY: ${{ secrets.KERNEL_SIGNING_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KERNEL_SIGNING_PRIVATE_KEY}" ]; then
+            echo "ERROR: secrets.KERNEL_SIGNING_PRIVATE_KEY is missing." >&2
+            exit 1
+          fi
+
+      - name: Install kernel build and ARM64 cross-compile dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential cpio dwarves flex \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            libelf-dev libssl-dev python3 xz-utils curl
+
+      - name: Download and extract WSL2-Linux-Kernel source
+        id: src
+        shell: bash
+        run: |
+          set -euo pipefail
+          URL="${{ steps.meta.outputs.source_url }}"
+          WSL_TAG="${{ steps.meta.outputs.wsl_kernel_tag }}"
+          mkdir -p work dist
+          curl -fsSL --retry 3 "${URL}" -o "work/${WSL_TAG}.tar.gz"
+          SHA="$(sha256sum "work/${WSL_TAG}.tar.gz" | awk '{print $1}')"
+          echo "source_sha256=${SHA}" >> "${GITHUB_OUTPUT}"
+          echo "Downloaded ${WSL_TAG}.tar.gz sha256=${SHA}"
+          tar -xf "work/${WSL_TAG}.tar.gz" -C work
+          SRC_DIR="$(find work -maxdepth 1 -mindepth 1 -type d -name 'WSL2-Linux-Kernel-*' | head -n 1)"
+          if [ -z "${SRC_DIR}" ]; then
+            echo "ERROR: Extracted WSL2-Linux-Kernel source directory not found" >&2
+            exit 1
+          fi
+          echo "src_dir=${SRC_DIR}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build x86_64 GPU-PV kernel (kernel-gpu-x64.bin)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SRC="${{ steps.src.outputs.src_dir }}"
+          mkdir -p work/build-gpu-x64
+          cp "${SRC}/Microsoft/config-wsl" work/build-gpu-x64/.config
+          while IFS= read -r line; do
+            sym="${line#CONFIG_}"
+            sym="${sym%=y}"
+            case "${line}" in
+              CONFIG_*=y)
+                "${SRC}/scripts/config" --file work/build-gpu-x64/.config --enable "${sym}"
+                ;;
+            esac
+          done < configs/gpu-overlay.fragment
+          make -C "${SRC}" O="${PWD}/work/build-gpu-x64" olddefconfig
+          make -C "${SRC}" O="${PWD}/work/build-gpu-x64" -j"$(nproc)" bzImage
+          cp work/build-gpu-x64/arch/x86/boot/bzImage dist/kernel-gpu-x64.bin
+          cp work/build-gpu-x64/.config dist/gpu-x64.config
+          grep -q '^CONFIG_EROFS_FS=y$' dist/gpu-x64.config
+          grep -q '^CONFIG_DXGKRNL=y$' dist/gpu-x64.config
+          grep -q '^CONFIG_BRIDGE=y$' dist/gpu-x64.config
+
+      - name: Build ARM64 GPU-PV kernel (kernel-gpu-arm64.bin)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SRC="${{ steps.src.outputs.src_dir }}"
+          mkdir -p work/build-gpu-arm64
+          cp "${SRC}/Microsoft/config-wsl-arm64" work/build-gpu-arm64/.config
+          while IFS= read -r line; do
+            sym="${line#CONFIG_}"
+            sym="${sym%=y}"
+            case "${line}" in
+              CONFIG_*=y)
+                "${SRC}/scripts/config" --file work/build-gpu-arm64/.config --enable "${sym}"
+                ;;
+            esac
+          done < configs/gpu-overlay.fragment
+          make -C "${SRC}" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O="${PWD}/work/build-gpu-arm64" olddefconfig
+          make -C "${SRC}" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O="${PWD}/work/build-gpu-arm64" -j"$(nproc)" Image
+          cp work/build-gpu-arm64/arch/arm64/boot/Image dist/kernel-gpu-arm64.bin
+          cp work/build-gpu-arm64/.config dist/gpu-arm64.config
+          grep -q '^CONFIG_EROFS_FS=y$' dist/gpu-arm64.config
+          grep -q '^CONFIG_DXGKRNL=y$' dist/gpu-arm64.config
+          grep -q '^CONFIG_BRIDGE=y$' dist/gpu-arm64.config
+
+      - name: Generate SHA256SUMS, signed manifest, and verify
+        shell: bash
+        env:
+          KERNEL_SIGNING_PRIVATE_KEY: ${{ secrets.KERNEL_SIGNING_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          (
+            cd dist
+            sha256sum kernel-gpu-x64.bin gpu-x64.config kernel-gpu-arm64.bin gpu-arm64.config > SHA256SUMS
+          )
+          python3 scripts/sign_release.py --build-manifest \
+            --release-tag "${{ steps.meta.outputs.release_tag }}" \
+            --base-url "${{ steps.meta.outputs.base_url }}" \
+            --extra-kernel gpu-x64:dist/kernel-gpu-x64.bin:dist/gpu-x64.config \
+            --extra-kernel gpu-arm64:dist/kernel-gpu-arm64.bin:dist/gpu-arm64.config \
+            --source-url "${{ steps.meta.outputs.source_url }}" \
+            --source-sha256 "${{ steps.src.outputs.source_sha256 }}" \
+            --out dist/kernels-manifest.json
+          python3 scripts/sign_release.py --derive-pub \
+            --priv-env KERNEL_SIGNING_PRIVATE_KEY \
+            --pub-out dist/release-public-key.hex
+          python3 scripts/sign_release.py --sign \
+            --priv-env KERNEL_SIGNING_PRIVATE_KEY \
+            --in dist/kernels-manifest.json \
+            --out dist/kernels-manifest.json.sig
+          python3 scripts/sign_release.py --verify \
+            --pub dist/release-public-key.hex \
+            --in dist/kernels-manifest.json \
+            --sig dist/kernels-manifest.json.sig
+          python3 scripts/sign_release.py --tamper-selftest \
+            --pub dist/release-public-key.hex \
+            --in dist/kernels-manifest.json \
+            --sig dist/kernels-manifest.json.sig
+
+      - name: Publish GitHub Release (external GPL-2.0-only GPU-PV artifacts)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.release_tag }}
+          name: "Tinbox GPU-PV Kernels ${{ steps.meta.outputs.release_tag }}"
+          body: |
+            External **GPL-2.0-only** GPU-PV Linux kernels (`dxgkrnl` + built-in `CONFIG_EROFS_FS=y` + `CONFIG_BRIDGE=y`)
+            built reproducibly from `${{ steps.meta.outputs.source_url }}` for **x86_64** (`kernel-gpu-x64.bin`) and **ARM64** (`kernel-gpu-arm64.bin`).
+
+            These binaries are NOT bundled inside the MIT OR Apache-2.0 `tinbox` source repository.
+            Verify `kernels-manifest.json` against `kernels-manifest.json.sig` and `release-public-key.hex` before use.
+          files: |
+            dist/kernel-gpu-x64.bin
+            dist/gpu-x64.config
+            dist/kernel-gpu-arm64.bin
+            dist/gpu-arm64.config
+            dist/SHA256SUMS
+            dist/kernels-manifest.json
+            dist/kernels-manifest.json.sig
+            dist/release-public-key.hex
