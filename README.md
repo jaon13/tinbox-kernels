@@ -29,7 +29,7 @@ tinbox kernel fetch `
 
 ## GPU-PV Kernels (x86_64 & ARM64)
 
-Trigger with a `gpu-kernels-v*` tag or manual `workflow_dispatch` to publish Ed25519-signed `microsoft/WSL2-Linux-Kernel` builds with built-in `dxgkrnl` + `CONFIG_EROFS_FS=y` + `CONFIG_BRIDGE=y` for both x64 PCs and Windows 11 ARM64 (RTX Spark PC) machines.
+Trigger with a `gpu-kernels-v*` tag or manual `workflow_dispatch` to publish Ed25519-signed `microsoft/WSL2-Linux-Kernel` builds with built-in `dxgkrnl` + `CONFIG_EROFS_FS=y` + `CONFIG_BRIDGE=y` for Windows 10/11 x64 PCs and experimental Windows 11 ARM64 preview targets (CI-built, awaiting physical ARM64 GPU hardware validation).
 
 ## License
 
